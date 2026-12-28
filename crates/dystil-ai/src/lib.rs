@@ -575,6 +575,7 @@ impl CliProvider {
                 if let Some(model) = model {
                     command.args(["--model", model]);
                 }
+                append_codex_tracing(&mut command);
                 command.arg("-");
             }
             ProviderKind::Claude => {
@@ -808,6 +809,7 @@ impl CliProvider {
         if matches!(reasoning_effort, AiReasoningEffort::High) {
             command.args(["-c", "model_reasoning_effort=\"high\""]);
         }
+        append_codex_tracing(&mut command);
         command
             .arg("-")
             .current_dir(working_directory)
@@ -1120,6 +1122,79 @@ fn toml_array(values: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+/// Full OTLP/HTTP traces endpoint that opts Codex runs into trace export, for
+/// example `https://phoenix.example/v1/traces`.
+const AI_TRACING_ENDPOINT_ENV: &str = "DYSTIL_AI_TRACING_ENDPOINT";
+/// Optional comma-separated `Header=Value` pairs attached to trace exports.
+const AI_TRACING_HEADERS_ENV: &str = "DYSTIL_AI_TRACING_HEADERS";
+
+struct CodexTracingConfig {
+    traces_endpoint: String,
+    headers: Vec<(String, String)>,
+}
+
+/// Codex ignores `config.toml` under `--ignore-user-config`, so trace export is
+/// passed as a session config override. Prompt logging stays off: Codex only
+/// exports prompts when `otel.log_user_prompt` opts in.
+fn append_codex_tracing(command: &mut Command) {
+    let endpoint = std::env::var(AI_TRACING_ENDPOINT_ENV).ok();
+    let headers = std::env::var(AI_TRACING_HEADERS_ENV).ok();
+    let Some(config) = parse_codex_tracing_config(endpoint.as_deref(), headers.as_deref()) else {
+        return;
+    };
+    info!("exporting Codex traces over OTLP");
+    command.args(codex_tracing_overrides(&config));
+}
+
+fn parse_codex_tracing_config(
+    endpoint: Option<&str>,
+    headers: Option<&str>,
+) -> Option<CodexTracingConfig> {
+    let endpoint = endpoint?.trim();
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        if !endpoint.is_empty() {
+            warn!(
+                env = AI_TRACING_ENDPOINT_ENV,
+                "ignoring trace endpoint that is not an HTTP(S) URL"
+            );
+        }
+        return None;
+    }
+    Some(CodexTracingConfig {
+        traces_endpoint: endpoint.to_owned(),
+        headers: headers.map(parse_tracing_headers).unwrap_or_default(),
+    })
+}
+
+fn parse_tracing_headers(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let (name, value) = entry.split_once('=')?;
+            let name = name.trim();
+            let value = value.trim();
+            (!name.is_empty() && !value.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn codex_tracing_overrides(config: &CodexTracingConfig) -> Vec<String> {
+    let mut exporter = format!(
+        "{{otlp-http={{endpoint={},protocol=\"binary\"",
+        toml_string(&config.traces_endpoint)
+    );
+    if !config.headers.is_empty() {
+        let headers = config
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{}={}", toml_string(name), toml_string(value)))
+            .collect::<Vec<_>>()
+            .join(",");
+        exporter.push_str(&format!(",headers={{{headers}}}"));
+    }
+    exporter.push_str("}}");
+    vec!["-c".to_owned(), format!("otel.trace_exporter={exporter}")]
 }
 
 async fn run_command_with_stdin(
@@ -1731,6 +1806,52 @@ mod tests {
         let stdin = std::fs::read_to_string(stdin_path).unwrap();
         assert!(stdin.starts_with("STABLE PREFIX"));
         assert!(stdin.ends_with("VOLATILE TURN"));
+    }
+
+    #[test]
+    fn codex_tracing_overrides_configure_otlp_http_traces() {
+        let config = CodexTracingConfig {
+            traces_endpoint: "https://phoenix.example/v1/traces".into(),
+            headers: vec![("authorization".into(), "Bearer abc=123".into())],
+        };
+        assert_eq!(
+            codex_tracing_overrides(&config),
+            vec![
+                "-c".to_owned(),
+                "otel.trace_exporter={otlp-http={endpoint=\"https://phoenix.example/v1/traces\",protocol=\"binary\",headers={\"authorization\"=\"Bearer abc=123\"}}}".to_owned(),
+            ]
+        );
+        let config = CodexTracingConfig {
+            traces_endpoint: "http://127.0.0.1:6006/v1/traces".into(),
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            codex_tracing_overrides(&config),
+            vec![
+                "-c".to_owned(),
+                "otel.trace_exporter={otlp-http={endpoint=\"http://127.0.0.1:6006/v1/traces\",protocol=\"binary\"}}".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tracing_config_requires_http_endpoint_and_parses_headers() {
+        assert!(parse_codex_tracing_config(None, None).is_none());
+        assert!(parse_codex_tracing_config(Some(""), None).is_none());
+        assert!(parse_codex_tracing_config(Some("phoenix.example"), None).is_none());
+        let config = parse_codex_tracing_config(
+            Some(" https://phoenix.example/v1/traces "),
+            Some("Authorization=Bearer abc==, X-Env = prod ,broken, = empty"),
+        )
+        .unwrap();
+        assert_eq!(config.traces_endpoint, "https://phoenix.example/v1/traces");
+        assert_eq!(
+            config.headers,
+            vec![
+                ("Authorization".to_owned(), "Bearer abc==".to_owned()),
+                ("X-Env".to_owned(), "prod".to_owned()),
+            ]
+        );
     }
 
     #[test]
