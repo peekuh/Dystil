@@ -84,6 +84,23 @@ requires a separate profile to enable observation. `apps/dystil/src-tauri/src/co
 `enable_observation_for_current_account`; `apps/dystil/src-tauri/src/work_insights_engine.rs`
 :: `reconcile`.
 
+### Opt-in Codex trace export
+
+Codex CLI runs spawned for AI features can export OpenTelemetry traces to a
+collector supplied in the app's environment. The export is off unless
+`DYSTIL_AI_TRACING_ENDPOINT` is set; `DYSTIL_AI_TRACING_HEADERS` optionally adds
+comma-separated `Header=Value` pairs. The endpoint is not compiled into the app
+and is unrelated to `DYSTIL_TELEMETRY_ENDPOINT`.
+`crates/dystil-ai/src/lib.rs :: append_codex_tracing()` passes Codex a session
+config override with a trace-only OTLP/HTTP exporter.
+
+Prompts and tool outputs are not included: Codex's `otel.log_user_prompt`
+defaults to false, Dystil does not configure a log exporter, and the MCP call
+spans carry tool and server names and identifiers, not arguments or results.
+Exported spans include tool names, model names, token counts, and session, turn,
+and conversation identifiers. Codex's own log-only account fields (`user.email`,
+`user.account_id`) stay in the log signal, which Dystil does not configure.
+
 ### Community builds: anonymous counters, on by default
 
 **Captured content never leaves.** No accessibility text, window titles, app names,

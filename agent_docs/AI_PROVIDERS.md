@@ -53,6 +53,27 @@ explicitly prohibits screenshots, external application launches, and business
 workflow execution; the second requires a generated skill to prefer available
 connectors/MCP, then local tools, then browser/computer control at runtime.
 
+## Opt-in Codex trace export
+
+Managed Codex and Claude runs are spawned through
+`crates/dystil-ai/src/lib.rs :: CliProvider`. Codex runs can export their own
+OpenTelemetry traces to a collector the user supplies. The feature is off
+unless the app process has `DYSTIL_AI_TRACING_ENDPOINT` set (an OTLP/HTTP traces
+endpoint, for example `https://phoenix.example/v1/traces`).
+`DYSTIL_AI_TRACING_HEADERS` optionally supplies comma-separated `Header=Value`
+pairs.
+
+`crates/dystil-ai/src/lib.rs :: append_codex_tracing()` appends a
+`-c otel.trace_exporter=...` session override to every Codex invocation, for
+structured inference and automation runs alike, because `--ignore-user-config`
+skips `config.toml`. Traces are Codex's native OTLP spans: tool calls appear as
+`mcp.tools.call` spans carrying `mcp.server.name` and `tool.name`, alongside
+model and token-usage spans. Prompt export remains off: Codex's
+`otel.log_user_prompt` defaults to false and Dystil does not enable it.
+
+Only the Codex CLI has this wiring today. Claude CLI and Pi runs do not receive
+the OTLP configuration. See `PRIVACY_AND_TELEMETRY.md` for the data boundary.
+
 ## Ollama — the local path
 
 `ai_presets.rs :: normalize_endpoint` maps `"ollama"` to
