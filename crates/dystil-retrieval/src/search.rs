@@ -4,6 +4,7 @@ use crate::evidence::{
     clip_middle, evidence_from_record, Evidence, EvidencePage, DEFAULT_SNIPPET_CHARS,
     MAX_SNIPPET_CHARS,
 };
+use crate::period::Period;
 use crate::{Result, RetrievalError, RetrievalService};
 
 const DEFAULT_LIMIT: u32 = 5;
@@ -26,6 +27,8 @@ pub struct SearchRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchPage {
     pub query: String,
+    pub start_time: String,
+    pub end_time: String,
     pub records: Vec<Evidence>,
     pub offset: u32,
     pub limit: u32,
@@ -62,6 +65,11 @@ impl RetrievalService {
             ));
         }
         validate_source_type(request.source_type.as_deref())?;
+        let period = Period::resolve(
+            request.start_time.as_deref(),
+            request.end_time.as_deref(),
+            self.default_days,
+        )?;
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let offset = request.offset.unwrap_or(0);
         let snippet_chars = request
@@ -73,8 +81,8 @@ impl RetrievalService {
             &self.pool,
             &dystil_storage::ActivitySearchQuery {
                 query: request.query.clone(),
-                start_time: request.start_time,
-                end_time: request.end_time,
+                start_time: Some(period.start_text()),
+                end_time: Some(period.end_text()),
                 source_type: request.source_type,
                 app_name: request.app_name,
                 window_name: request.window_name,
@@ -117,6 +125,8 @@ impl RetrievalService {
         records.truncate(limit as usize);
         Ok(SearchPage {
             query: request.query,
+            start_time: period.start_text(),
+            end_time: period.end_text(),
             records,
             offset,
             limit,
@@ -139,11 +149,11 @@ impl RetrievalService {
     }
 
     pub async fn range(&self, request: RangeRequest) -> Result<EvidencePage> {
-        if request.start_time.trim().is_empty() || request.end_time.trim().is_empty() {
-            return Err(RetrievalError::InvalidRequest(
-                "start_time and end_time are required".into(),
-            ));
-        }
+        let period = Period::resolve(
+            Some(&request.start_time),
+            Some(&request.end_time),
+            self.default_days,
+        )?;
         validate_source_type(request.source_type.as_deref())?;
         let limit = request.limit.unwrap_or(20).clamp(1, 50);
         let offset = request.offset.unwrap_or(0);
@@ -151,8 +161,8 @@ impl RetrievalService {
         let mut rows = dystil_storage::get_activity_range(
             &self.pool,
             &dystil_storage::ActivityRangeQuery {
-                start_time: request.start_time,
-                end_time: request.end_time,
+                start_time: period.start_text(),
+                end_time: period.end_text(),
                 source_type: request.source_type,
                 app_name: request.app_name,
                 window_name: request.window_name,
